@@ -1,0 +1,16 @@
+{
+  "name": "codex-async-mcp",
+  "version": "1.0.0",
+  "description": "Minimal, zero-dependency async & parallel MCP server for local Codex CLI.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "codex-mcp": "./server.mjs"
+  },
+  "scripts": {
+    "start": "node ./server.mjs",
+    "test": "node --test ./test.mjs"
+  }
+}

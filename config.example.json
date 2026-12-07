@@ -1,0 +1,22 @@
+{
+  "allowedRoots": [],
+  "models": [],
+  "efforts": ["low", "medium", "high", "xhigh"],
+  "permissions": ["read-only", "workspace-write"],
+  "defaultModel": "",
+  "defaultEffort": "medium",
+  "defaultPermission": "workspace-write",
+  "permissionCeiling": "workspace-write",
+  "maxConcurrent": 5,
+  "defaultWaitMs": 60000,
+  "maxWaitMs": 120000,
+  "timeoutMs": 7200000,
+  "maxTimeoutMs": 7200000,
+  "idleTimeoutMs": 900000,
+  "modelContextWindow": null,
+  "autoCompactTokenLimit": null,
+  "autoCompactTokenLimitScope": "",
+  "maxInlineOutputChars": 12000,
+  "maxBatchInlineChars": 24000,
+  "cancelWaitMs": 3000
+}
