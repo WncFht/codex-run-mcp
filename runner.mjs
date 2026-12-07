@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createReadStream, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { glob, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -114,19 +114,24 @@ function procGroup(pid) {
 // A zombie can keep kill(-pgid, 0) successful until its parent reaps it.
 function hasLiveMember(pgid, procPgid) {
   if (!signalGroup(pgid, 0)) return false;
-  if (!procPgid) return true;
-  try {
-    for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
-      try {
-        const s = readFileSync(`/proc/${pid}/stat`, 'utf8');
-        const [status, , group] = s.slice(s.lastIndexOf(')') + 2).split(' ');
-        if (Number(group) === procPgid && status !== 'Z' && status !== 'X') return true;
-      } catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ESRCH') throw err; }
-    }
-    return false;
-  } catch {
-    return true;
+  if (procPgid) {
+    try {
+      for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
+        try {
+          const s = readFileSync(`/proc/${pid}/stat`, 'utf8');
+          const [status, , group] = s.slice(s.lastIndexOf(')') + 2).split(' ');
+          if (Number(group) === procPgid && status !== 'Z' && status !== 'X') return true;
+        } catch (err) { if (err.code !== 'ENOENT' && err.code !== 'ESRCH') throw err; }
+      }
+      return false;
+    } catch { /* Fall through to ps on restricted /proc. */ }
   }
+  const r = spawnSync('ps', ['-o', 'stat=', '-g', String(pgid)], { encoding: 'utf8' });
+  if (r.status !== 0) return false;
+  return r.stdout.split(/\r?\n/).some(line => {
+    const st = line.trim();
+    return Boolean(st) && !st.startsWith('Z') && !st.startsWith('X');
+  });
 }
 
 export async function execute(state, prompt, timeoutMs, signal, onUpdate) {
@@ -166,7 +171,8 @@ export async function execute(state, prompt, timeoutMs, signal, onUpdate) {
       const deadline = performance.now() + 2000;
       while (signalGroup(child.pid, 0) && performance.now() < deadline) await delay(40);
       if (signalGroup(child.pid, 'SIGKILL')) {
-        while (hasLiveMember(child.pid, procPgid)) await delay(40);
+        const killDeadline = performance.now() + 3000;
+        while (hasLiveMember(child.pid, procPgid) && performance.now() < killDeadline) await delay(40);
       }
     })();
     return killing;

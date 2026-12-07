@@ -5,14 +5,14 @@
 ## 特性
 
 - **默认非阻塞并行**：`codex_run` 默认 `waitMs: 0` 立即返回 `sessionId` 与 `runId`，主模型可并发启动多任务或继续本地工作。
-- **跨进程内核并发锁**：基于永久槽位文件与 Linux `flock` 控制多会话全局并发上限，同时对单会话加锁防止并发续接；进程异常崩溃由内核自动解锁。
+- **跨进程内核并发锁**：基于永久槽位文件与内核 `flock(2)` 控制多会话全局并发上限（Linux 调 `flock`，macOS 调内置 `/usr/bin/perl`），同时对单会话加锁防止并发续接；进程异常崩溃由内核自动解锁。
 - **三工具自解释**：合并状态查询、批量等待（`any` / `all`）、结果收取与最近历史找回到 `codex_wait`，无需额外维护 Skill 文件。
 - **有界解析与输出裁剪**：JSONL 流在 `JSON.parse` 前按 2 MiB 行上限截断保护内存；完整回答归档到磁盘 `outputs/<runId>.md`，批量内联按水填充均分预算并附带 `outputPath`。
 - **完整生命周期与压缩支持**：支持同会话续接及切换模型、独立总时限与空闲看门狗（含 rollout 活性监测）、可选短上下文与自动压缩参数覆盖、进程组优雅终止。
 
 ## 环境要求
 
-- Linux（依赖 util-linux `flock`；受限 `/proc` 或无 `/proc` 时进程组探测自动降级）
+- Linux（需 util-linux `flock`）或 macOS（使用系统自带 `/usr/bin/perl` 执行内核 `flock(2)`，无需额外安装）
 - Node.js `>= 24`（零第三方 npm 依赖）
 - 本地已安装并认证的 Codex CLI（支持 `codex exec resume --json -o`）
 
@@ -47,14 +47,14 @@ cp config.example.json config.json
 | 工具 | 作用 | 常用参数 |
 | --- | --- | --- |
 | `codex_run` | 启动新任务或续接已完成会话（默认非阻塞立即返回） | `prompt`（必填）、`cwd`（新建必填）、`model`、`reasoningEffort`、`permission`、`sessionId`（续接用）、`label`、`waitMs`（默认 `0`）、`timeoutMs` |
-| `codex_wait` | 查状态、批量等待与收取结果；省略 `sessionIds` 查全部活跃任务 | `sessionIds`、`mode`（`"any"` \| `"all"`，默认 `"any"`）、`waitMs`（默认 `60000`，`0` 为瞬时轮询）、`includeOutput`（默认 `true`）、`recent`（`0..20`，找回最近完成会话） |
+| `codex_wait` | 查状态、批量等待与收取结果；省略 `sessionIds` 查全部活跃任务 | `sessionIds`、`mode`（`"any"` \| `"all"`，默认 `"any"`）、`waitMs`（默认 `120000`，`0` 为瞬时轮询）、`includeOutput`（默认 `true`）、`recent`（`0..20`，找回最近完成会话） |
 | `codex_cancel` | 中止指定会话的当前轮次并确认退出释放槽位 | `sessionIds`（必填非空数组） |
 
 典型并发流程：
 
 1. 连续调用 `codex_run` 启动 2–3 个独立任务，立即拿到各任务的 `sessionId`、`runId` 与当前 `slots: { active, limit }`。
 2. 主模型先完成自己的独立工作，期间无需反复轮询。
-3. 调用 `codex_wait({ sessionIds, mode: "any", waitMs: 60000 })`，谁先完成先收取谁的结果；超时后 `waitExpired: true`，后台任务不受影响。
+3. 调用 `codex_wait({ sessionIds, mode: "any", waitMs: 120000 })`，谁先完成先收取谁的结果；超时后 `waitExpired: true`，后台任务不受影响。
 4. 需要追问或升级模型时，传原 `sessionId` 与新 `prompt`（及可选新 `model`）再次调用 `codex_run`。
 
 ## 配置与环境变量

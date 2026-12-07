@@ -15,8 +15,8 @@ const defaults = {
   defaultPermission: 'workspace-write',
   permissionCeiling: 'workspace-write',
   maxConcurrent: 5,
-  defaultWaitMs: 60000,
-  maxWaitMs: 120000,
+  defaultWaitMs: 120000,
+  maxWaitMs: 150000,
   timeoutMs: 7200000,
   maxTimeoutMs: 7200000,
   idleTimeoutMs: 900000,
@@ -70,10 +70,14 @@ export function initializeStore() {
   for (const path of slots) closeSync(openSync(path, 'a', 0o600));
 }
 
+const perlLock = 'use Fcntl ":flock"; use Errno; open(my $f, "<&=", 3) or exit 2; flock($f, LOCK_EX|LOCK_NB) ? exit 0 : ($!{EWOULDBLOCK} || $!{EAGAIN} ? exit 1 : exit 2);';
+
 function lock(path) {
   const fd = openSync(path, 'a+', 0o600);
-  // fd 3 in flock shares our open file description. Closing the parent's fd unlocks it.
-  const r = spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+  // fd 3 shares our open file description. Closing the parent's fd unlocks it.
+  const r = process.platform === 'linux'
+    ? spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] })
+    : spawnSync('/usr/bin/perl', ['-e', perlLock], { stdio: ['ignore', 'ignore', 'pipe', fd] });
   if (r.status === 0) return () => closeSync(fd);
   closeSync(fd);
   if (r.status === 1) return null;

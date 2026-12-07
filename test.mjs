@@ -70,8 +70,8 @@ const baseConfig = {
   defaultPermission: 'workspace-write',
   permissionCeiling: 'workspace-write',
   maxConcurrent: 5,
-  defaultWaitMs: 60000,
-  maxWaitMs: 120000,
+  defaultWaitMs: 120000,
+  maxWaitMs: 150000,
   timeoutMs: 7200000,
   maxTimeoutMs: 7200000,
   idleTimeoutMs: 900000,
@@ -105,7 +105,7 @@ function emit(event) { writeSync(1, JSON.stringify(event) + '\r\n'); }
 if (spec.stubborn) process.on('SIGTERM', () => {});
 if (spec.descendant) {
   const child = spawn(process.execPath, ['-e',
-    "process.on('SIGTERM',()=>{});require('fs').writeFileSync(process.argv[1],require('fs').readFileSync('/proc/self/stat','utf8').split(' ')[0]);setInterval(()=>{},60000)",
+    "process.on('SIGTERM',()=>{});const fs=require('fs');let p=String(process.pid);try{p=fs.readFileSync('/proc/self/stat','utf8').split(' ')[0]}catch{}fs.writeFileSync(process.argv[1],p);setInterval(()=>{},60000)",
     join(dir, 'descendant')], { stdio: ['ignore', 1, 2] });
   child.unref();
   while (!existsSync(join(dir, 'descendant'))) await delay(10);
@@ -263,7 +263,11 @@ test('protocol wait cancellation leaves worker alive and cross-process cancel co
   const confirmation = await cancel(b, [r.sessionId, unknown]);
   assert.deepEqual(confirmation.items.map(s => s.status), ['cancelled', 'not-found']);
   assert.equal(disk(r.sessionId).status, 'cancelled');
-  assert.equal(spawnSync('flock', ['-n', join(data, 'sessions', r.sessionId + '.lock'), 'true']).status, 0);
+  const lockPath = join(data, 'sessions', r.sessionId + '.lock');
+  const unlocked = process.platform === 'linux'
+    ? spawnSync('flock', ['-n', lockPath, 'true']).status === 0
+    : spawnSync('/usr/bin/perl', ['-MFcntl=:flock', '-e', 'open(my $f,"+<",shift) && flock($f,LOCK_EX|LOCK_NB) ? exit 0 : exit 1', lockPath]).status === 0;
+  assert.equal(unlocked, true);
   assert.equal((await cancel(a, [r.sessionId])).items[0].status, 'already-terminal');
 });
 
@@ -276,8 +280,13 @@ test('TERM-resistant descendant outlives its leader and cancelling stays honest 
   assert.equal((await cancel(c, [r.sessionId])).items[0].status, 'cancelling');
   assert.equal((await launch(b, {}, { sessionId: r.sessionId })).code, 'session-busy');
   assert.equal((await finished(b, r.sessionId)).status, 'cancelled');
-  const proc = '/proc/' + pid + '/stat';
-  assert.ok(!existsSync(proc) || readFileSync(proc, 'utf8').includes(') Z '));
+  if (process.platform === 'linux') {
+    const proc = '/proc/' + pid + '/stat';
+    assert.ok(!existsSync(proc) || readFileSync(proc, 'utf8').includes(') Z '));
+  } else {
+    const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+    assert.ok(ps.status !== 0 || !ps.stdout.trim() || ps.stdout.trim().startsWith('Z'));
+  }
   configure({});
 });
 
