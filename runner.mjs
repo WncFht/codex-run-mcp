@@ -91,7 +91,12 @@ function rolloutMonitor() {
 function signalGroup(pid, signal) {
   if (!pid) return false;
   try { process.kill(-pid, signal); return true; }
-  catch (err) { if (err.code !== 'ESRCH') throw err; return false; }
+  catch (err) {
+    if (err.code === 'ESRCH') return false;
+    // macOS Darwin can transiently return EPERM while a SIGKILLed process group is tearing down.
+    if (err.code === 'EPERM' && process.platform === 'darwin') return false;
+    throw err;
+  }
 }
 
 // A sandbox can mount /proc from its parent PID namespace. Resolve our child's
@@ -126,11 +131,11 @@ function hasLiveMember(pgid, procPgid) {
       return false;
     } catch { /* Fall through to ps on restricted /proc. */ }
   }
-  const r = spawnSync('ps', ['-o', 'stat=', '-g', String(pgid)], { encoding: 'utf8' });
+  const r = spawnSync('ps', ['-ax', '-o', 'pgid=,stat='], { encoding: 'utf8' });
   if (r.status !== 0) return false;
   return r.stdout.split(/\r?\n/).some(line => {
-    const st = line.trim();
-    return Boolean(st) && !st.startsWith('Z') && !st.startsWith('X');
+    const [g, st] = line.trim().split(/\s+/);
+    return Number(g) === pgid && Boolean(st) && !st.startsWith('Z') && !st.startsWith('X');
   });
 }
 

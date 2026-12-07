@@ -266,7 +266,7 @@ test('protocol wait cancellation leaves worker alive and cross-process cancel co
   const lockPath = join(data, 'sessions', r.sessionId + '.lock');
   const unlocked = process.platform === 'linux'
     ? spawnSync('flock', ['-n', lockPath, 'true']).status === 0
-    : spawnSync('/usr/bin/perl', ['-MFcntl=:flock', '-e', 'open(my $f,"+<",shift) && flock($f,LOCK_EX|LOCK_NB) ? exit 0 : exit 1', lockPath]).status === 0;
+    : spawnSync('/usr/bin/perl', ['-MFcntl=:flock', '-e', 'open(my $f,"+<",$ARGV[0]) or exit 2; exit(flock($f,LOCK_EX()|LOCK_NB()) ? 0 : 1)', lockPath]).status === 0;
   assert.equal(unlocked, true);
   assert.equal((await cancel(a, [r.sessionId])).items[0].status, 'already-terminal');
 });

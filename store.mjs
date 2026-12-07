@@ -70,7 +70,7 @@ export function initializeStore() {
   for (const path of slots) closeSync(openSync(path, 'a', 0o600));
 }
 
-const perlLock = 'use Fcntl ":flock"; use Errno; open(my $f, "<&=", 3) or exit 2; flock($f, LOCK_EX|LOCK_NB) ? exit 0 : ($!{EWOULDBLOCK} || $!{EAGAIN} ? exit 1 : exit 2);';
+const perlLock = 'use Fcntl ":flock"; use Errno; open(my $f, "<&=", 3) or exit 2; exit(flock($f, LOCK_EX()|LOCK_NB()) ? 0 : ($!{EWOULDBLOCK} || $!{EAGAIN} ? 1 : 2));';
 
 function lock(path) {
   const fd = openSync(path, 'a+', 0o600);
