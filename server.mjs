@@ -344,7 +344,7 @@ function send(frame) {
 async function dispatch(message, signal) {
   const { method, params = {} } = message;
   if (method === 'initialize') return { protocolVersion: versions.includes(params.protocolVersion)
-    ? params.protocolVersion : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-mcp', version: '1.0.0' } };
+    ? params.protocolVersion : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-run-mcp', version: '1.0.0' } };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools };
   if (method !== 'tools/call') throw Object.assign(new Error('Method not found'), { code: -32601 });

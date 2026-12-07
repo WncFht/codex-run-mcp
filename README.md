@@ -1,46 +1,48 @@
-# codex-async-mcp
+# codex-run-mcp
 
-轻量、零依赖的本机 Codex CLI 异步并发 MCP（Model Context Protocol）服务。通过 `codex_run`、`codex_wait`、`codex_cancel` 三个工具，让主模型并行派发多个后台 Codex 任务并继续处理其他工作，按需回收结果。
+轻量、零依赖的本机 OpenAI Codex CLI 异步并发 MCP（Model Context Protocol）服务。通过 `codex_run`、`codex_wait`、`codex_cancel` 三个正交工具，让主模型并行派发多个后台 Codex 任务并继续处理其他工作，按需回收结果。
 
 ## 特性
 
-- **默认非阻塞并行**：`codex_run` 默认 `waitMs: 0` 立即返回 `sessionId` 与 `runId`，主模型可并发启动多任务或继续本地工作。
-- **跨进程内核并发锁**：基于永久槽位文件与内核 `flock(2)` 控制多会话全局并发上限（Linux 调 `flock`，macOS 调内置 `/usr/bin/perl`），同时对单会话加锁防止并发续接；进程异常崩溃由内核自动解锁。
-- **三工具自解释**：合并状态查询、批量等待（`any` / `all`）、结果收取与最近历史找回到 `codex_wait`，无需额外维护 Skill 文件。
-- **有界解析与输出裁剪**：JSONL 流在 `JSON.parse` 前按 2 MiB 行上限截断保护内存；完整回答归档到磁盘 `outputs/<runId>.md`，批量内联按水填充均分预算并附带 `outputPath`。
-- **完整生命周期与压缩支持**：支持同会话续接及切换模型、独立总时限与空闲看门狗（含 rollout 活性监测）、可选短上下文与自动压缩参数覆盖、进程组优雅终止。
+- **默认非阻塞并行**：`codex_run` 默认 `waitMs: 0` 立即返回 `sessionId`、`runId` 与当前并发水位 `slots`，主模型可并发启动多任务或继续本地工作；短任务也可显式传 `waitMs > 0` 单次直接拿结果。
+- **无常驻 Daemon 的跨进程并发锁**：基于永久槽位文件与内核 `flock(2)` 控制多会话全局并发上限（Linux 调 `flock`，macOS 调内置 `/usr/bin/perl`），并对单会话加锁防止并发续接；进程异常崩溃由内核自动解锁。
+- **三工具自解释**：合并状态轮询、批量等待（`any` / `all`）、结果收取与最近历史找回到 `codex_wait`，参数枚举由 `config.json` 动态注入 schema，无需额外维护 Skill 文件。
+- **有界解析与输出裁剪**：JSONL 流在 `JSON.parse` 前按 2 MiB 行上限截断保护内存；完整回答经 Codex `-o` 归档到 `outputs/<runId>.md`，批量内联按水填充均分预算并附带绝对 `outputPath`。
+- **完整生命周期与压缩支持**：支持同会话续接与切换模型（`codex exec resume`）、独立总时限与空闲看门狗（含 rollout 活性监测）、可选短上下文与自动压缩参数覆盖、进程组优雅终止。
 
 ## 环境要求
 
 - Linux（需 util-linux `flock`）或 macOS（使用系统自带 `/usr/bin/perl` 执行内核 `flock(2)`，无需额外安装）
-- Node.js `>= 24`（零第三方 npm 依赖）
-- 本地已安装并认证的 Codex CLI（支持 `codex exec resume --json -o`）
+- Node.js `>= 24`（纯内置模块，零第三方 npm 依赖）
+- 本地已安装并完成认证的 Codex CLI（支持 `codex exec resume --json -o`）
 
 ## 快速开始
 
-复制示例配置并按需调整模型、权限与并发上限：
+克隆仓库并按需复制配置模板：
 
 ```bash
+git clone https://github.com/WncFht/codex-run-mcp.git
+cd codex-run-mcp
 cp config.example.json config.json
 ```
 
-在 MCP 客户端配置（如 `mcp_config.json`）中注册 stdio 服务：
+在 MCP 客户端配置（如 Antigravity / Claude Code 的 `mcp_config.json`）中注册 stdio 服务：
 
 ```json
 {
   "mcpServers": {
     "codex": {
       "command": "node",
-      "args": ["/abs/path/to/codex_mcp/server.mjs"],
+      "args": ["/abs/path/to/codex-run-mcp/server.mjs"],
       "env": {
-        "CODEX_MCP_CONFIG": "/abs/path/to/codex_mcp/config.json"
+        "CODEX_MCP_CONFIG": "/abs/path/to/codex-run-mcp/config.json"
       }
     }
   }
 }
 ```
 
-也可在目录内运行 `npm link` 后直接将 `command` 设为 `codex-mcp`。
+也可在目录内执行 `npm link` 后直接将 `command` 设为 `codex-run-mcp`。
 
 ## 工具接口
 
@@ -52,19 +54,19 @@ cp config.example.json config.json
 
 典型并发流程：
 
-1. 连续调用 `codex_run` 启动 2–3 个独立任务，立即拿到各任务的 `sessionId`、`runId` 与当前 `slots: { active, limit }`。
-2. 主模型先完成自己的独立工作，期间无需反复轮询。
-3. 调用 `codex_wait({ sessionIds, mode: "any", waitMs: 120000 })`，谁先完成先收取谁的结果；超时后 `waitExpired: true`，后台任务不受影响。
+1. 连续调用 `codex_run` 启动 2–5 个独立任务，立即拿到各任务的 `sessionId`、`runId` 与当前 `slots: { active, limit }`。
+2. 主模型先完成自己的独立工作，期间无需空轮询；需要时可用 `codex_wait({ waitMs: 0, includeOutput: false })` 瞬时查看 `phase`、`step` 与最新 240 字 `preview`。
+3. 准备收取结果时调用 `codex_wait({ sessionIds, mode: "any", waitMs: 120000 })`，谁先完成先返回谁的 `output`；超时后 `waitExpired: true`，后台任务继续执行。
 4. 需要追问或升级模型时，传原 `sessionId` 与新 `prompt`（及可选新 `model`）再次调用 `codex_run`。
 
 ## 配置与环境变量
 
-所有默认值均可在 [config.example.json](config.example.json) 中查看，未设置 `CODEX_MCP_CONFIG` 时读取同目录 `config.json`（不存在则回退内置默认值）。
+所有默认值见 [config.example.json](config.example.json)。未设置 `CODEX_MCP_CONFIG` 时读取同目录 `config.json`，不存在则回退内置中性默认值。
 
 | 环境变量 | 说明 |
 | --- | --- |
 | `CODEX_MCP_CONFIG` | 自定义 JSON 配置文件路径。 |
-| `CODEX_MCP_DATA_DIR` | 运行时数据目录（含 `slots/`、`sessions/`、`outputs/`、`abort/`），默认 `$XDG_STATE_HOME/codex-mcp` 或 `~/.local/state/codex-mcp`。 |
+| `CODEX_MCP_DATA_DIR` | 运行时数据目录（含 `slots/`、`sessions/`、`outputs/`、`abort/`），默认 `$XDG_STATE_HOME/codex-run-mcp` 或 `~/.local/state/codex-run-mcp`。 |
 | `CODEX_MCP_ALLOWED_ROOTS` | 可选，按 `:` 分隔的允许工作目录白名单，覆盖配置中的 `allowedRoots`；为空时不限制根目录。 |
 | `CODEX_HOME` | Codex CLI 配置与 rollout 目录，默认 `~/.codex`。 |
 
@@ -77,6 +79,7 @@ cp config.example.json config.json
 | `efforts` / `defaultEffort` | `["low","medium","high","xhigh"]` / `"medium"` | 允许的 `reasoningEffort` 与默认值。 |
 | `permissions` / `defaultPermission` / `permissionCeiling` | `["read-only","workspace-write"]` | 合法权限、默认值与硬上限；续接继承权限受上限约束。 |
 | `maxConcurrent` | `5` | 跨会话共享的最大并发任务槽数。 |
+| `defaultWaitMs` / `maxWaitMs` | `120000` / `150000` | `codex_wait` 默认与最大单次阻塞等待时长（毫秒）。 |
 | `timeoutMs` / `idleTimeoutMs` | `7200000` / `900000` | 单轮总时限（2 小时）与无活动看门狗（15 分钟）；超时与失败均保留 `codexThreadId` 与部分正文。 |
 | `modelContextWindow` / `autoCompactTokenLimit` / `autoCompactTokenLimitScope` | `null` / `null` / `""` | 为正整数时显式传给 Codex 锁定上下文窗口与自动压缩阈值；为 `null` 时沿用 Codex 配置。 |
 | `maxInlineOutputChars` / `maxBatchInlineChars` | `12000` / `24000` | 单条与整批内联正文上限；超限时返回首尾片段与完整 `outputPath`。 |
@@ -84,12 +87,13 @@ cp config.example.json config.json
 ## 项目结构与测试
 
 ```text
-├── package.json         # ESM 与 codex-mcp 入口定义
+├── LICENSE              # MIT 协议
+├── package.json         # ESM 与 codex-run-mcp 入口定义
 ├── config.example.json  # 中性示例配置
 ├── server.mjs           # MCP stdio JSON-RPC 服务与 3 工具路由
 ├── store.mjs            # 配置加载、flock 双锁、轻量状态与输出归档
 ├── runner.mjs           # Codex CLI 执行器、有界 JSONL 解析与双看门狗
-└── test.mjs             # 离线多进程确定性测试集
+└── test.mjs             # 离线多进程确定性测试集（13 项）
 ```
 
 运行全部离线回归测试（不调用外部模型 API）：
@@ -103,3 +107,14 @@ npm test
 - 服务收到 stdin EOF、`SIGINT` 或 `SIGTERM` 时会优雅终止本进程启动的 Codex 进程组（`SIGTERM` 2 秒后升级 `SIGKILL`）并释放锁。
 - 若服务进程遭遇不可捕获的 `SIGKILL`，内核会自动释放锁，下次查询或续接时该会话恢复为 `stale`；但脱离父进程组的孤儿 Codex 子进程可能仍存活。
 - 数据目录所在文件系统必须支持内核 `flock` 与同目录原子 `rename`。
+
+## 相关参考
+
+- [openai/codex](https://github.com/openai/codex)：OpenAI Codex CLI 本体，本服务底层通过 `codex exec --json` 与 `codex exec resume` 驱动。
+- [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc)：OpenAI 官方面向 Claude Code 的 Codex 集成插件，参考了其异步任务状态机与取消/结果分离设计。
+- [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)：早期外部子智能体 MCP 桥接的灵感来源；本项目在此基础上彻底重写为零依赖、面向并发与长任务的精简独立实现。
+- [modelcontextprotocol/modelcontextprotocol](https://github.com/modelcontextprotocol/modelcontextprotocol)：MCP 协议规范及异步 Tasks（SEP-1686）生命周期设计参考。
+
+## License
+
+[MIT](LICENSE)

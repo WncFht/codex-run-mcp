@@ -1,13 +1,32 @@
 {
-  "name": "codex-async-mcp",
+  "name": "codex-run-mcp",
   "version": "1.0.0",
-  "description": "Minimal, zero-dependency async & parallel MCP server for local Codex CLI.",
+  "description": "Minimal, zero-dependency async and parallel MCP server for local OpenAI Codex CLI.",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WncFht/codex-run-mcp.git"
+  },
+  "homepage": "https://github.com/WncFht/codex-run-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/WncFht/codex-run-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "codex",
+    "openai-codex",
+    "async",
+    "parallel",
+    "subagent",
+    "cli"
+  ],
   "bin": {
-    "codex-mcp": "./server.mjs"
+    "codex-run-mcp": "./server.mjs"
   },
   "scripts": {
     "start": "node ./server.mjs",

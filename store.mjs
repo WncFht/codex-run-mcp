@@ -54,7 +54,7 @@ export function isAllowedCwd(canonicalCwd) {
   return allowedRoots.some(r => canonicalCwd === r || canonicalCwd.startsWith(r + '/'));
 }
 
-const defaultDataDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-mcp');
+const defaultDataDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-run-mcp');
 export const dataDir = resolve(process.env.CODEX_MCP_DATA_DIR || defaultDataDir);
 export const id = prefix => prefix + '_' + randomBytes(8).toString('hex');
 const sessionFile = sid => join(dataDir, 'sessions', sid + '.json');
