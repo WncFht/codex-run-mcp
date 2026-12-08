@@ -5,17 +5,18 @@ import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as store from './store.mjs';
+import { runIdPattern, sessionIdPattern, sinceUpdateSec } from './run-reader.mjs';
 import { execute } from './runner.mjs';
 
 const { config: c } = store;
-const sid = { type: 'string', pattern: '^codex_[0-9a-f]{16}$' };
+const sid = { type: 'string', pattern: sessionIdPattern.source };
 const ids = { type: 'array', items: sid, uniqueItems: true };
 const integer = (minimum, maximum, value) => ({ type: 'integer', minimum, maximum, default: value });
 const choice = (values, value) => values.length
   ? { type: 'string', enum: values, ...(value ? { default: value } : {}) }
   : { type: 'string', minLength: 1, maxLength: 120, ...(value ? { default: value } : {}) };
-function tool(name, description, properties, required = []) {
-  return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } };
+function tool(name, description, properties, required = [], constraints = {}) {
+  return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false, ...constraints } };
 }
 const cwdDescription = store.allowedRoots.length
   ? `Absolute existing directory within configured allowedRoots (${store.allowedRoots.join(', ')}). Required on fresh runs.`
@@ -30,32 +31,63 @@ const tools = [
     label: { type: 'string', maxLength: 80 }, waitMs: integer(0, c.maxWaitMs, 0),
     timeoutMs: { ...integer(1, c.maxTimeoutMs, c.timeoutMs), description: 'Wall-clock limit for this worker in milliseconds.' },
   }, ['prompt']),
-  tool('codex_wait', `Snapshot target turns and collect their status in items alongside current slots. Omit sessionIds for all active turns (optionally add recent to include recently finished sessions). any returns on the first terminal item, all waits for every item. Set waitMs=0 to poll. waitExpired means the waiting deadline elapsed; workers continue. Terminal output shares a ${c.maxBatchInlineChars}-character batch budget (up to ${c.maxInlineOutputChars} each). Read outputPath for the complete answer when truncated.`, {
+  tool('codex_wait', `Snapshot target turns and collect their status in items alongside current slots. Use targets for exact (sessionId, runId) pairs across resumes. An unknown pair returns immediately with a not-found item in either mode. Omit targets and sessionIds for all active turns (optionally add recent to include recently finished sessions). any returns on the first terminal item, all waits for every item. Set waitMs=0 to poll. waitExpired means the waiting deadline elapsed; workers continue. Terminal output shares a ${c.maxBatchInlineChars}-character batch budget (up to ${c.maxInlineOutputChars} each). Read outputPath for the complete answer when truncated.`, {
+    targets: { type: 'array', minItems: 1, uniqueItems: true, items: {
+      type: 'object', properties: { sessionId: sid, runId: { type: 'string', pattern: runIdPattern.source } },
+      required: ['sessionId', 'runId'], additionalProperties: false,
+    } },
     sessionIds: ids, mode: choice(['any', 'all'], 'any'), waitMs: integer(0, c.maxWaitMs, c.defaultWaitMs),
     includeOutput: { type: 'boolean', default: true },
     recent: { ...integer(0, 20, 0), description: 'When sessionIds is omitted, also include up to N most recently finished sessions.' },
-  }),
+  }, [], { not: { anyOf: [{ required: ['targets', 'sessionIds'] }, { required: ['targets', 'recent'] }] } }),
   tool('codex_cancel', `Cancel the current runs of the specified sessions. After up to ${c.cancelWaitMs} ms, items report cancelled (finalized), cancelling (still stopping), already-terminal or not-found. Poll codex_wait to confirm pending cancellations.`, {
     sessionIds: { ...ids, minItems: 1 },
   }, ['sessionIds']),
 ];
 
+const sessionIdsHint = 'sessionIds: ["codex_..."]';
+const targetsHint = 'targets: [{ sessionId, runId }]';
+const waitHint = sessionIdsHint + ' or ' + targetsHint;
+const aliasHints = {
+  codex_run: { sandbox: 'permission' },
+  codex_wait: { jobId: waitHint, sessionId: waitHint, runId: targetsHint },
+  codex_cancel: { jobId: sessionIdsHint, sessionId: sessionIdsHint },
+};
+
 function validate(value, schema, key) {
   const fail = msg => { throw new Error(`${key}: ${msg}`); };
   switch (schema.type) {
-    case 'object':
+    case 'object': {
       if (!value || typeof value !== 'object' || Array.isArray(value)) fail('expected object');
-      for (const prop of schema.required) if (!Object.hasOwn(value, prop)) fail('missing ' + prop);
-      for (const [prop, v] of Object.entries(value)) {
-        if (!Object.hasOwn(schema.properties, prop)) fail('unknown field ' + prop);
-        validate(v, schema.properties[prop], prop);
+      const missing = schema.required.filter(prop => !Object.hasOwn(value, prop));
+      const unknown = Object.keys(value).filter(prop => !Object.hasOwn(schema.properties, prop));
+      if (missing.length || unknown.length) {
+        const messages = [];
+        if (missing.length) messages.push('missing required fields: ' + missing.join(', '));
+        if (unknown.length) messages.push('unknown fields: ' + unknown.join(', '));
+        messages.push('allowed fields: ' + Object.keys(schema.properties).join(', '));
+        const hints = aliasHints[key] ?? {};
+        for (const prop of unknown) {
+          if (Object.hasOwn(hints, prop)) messages.push('for ' + prop + ' use ' + hints[prop]);
+        }
+        fail(messages.join('. '));
+      }
+      for (const { required } of schema.not?.anyOf ?? []) {
+        if (required.every(prop => Object.hasOwn(value, prop))) fail(required.join(' and ') + ' are mutually exclusive');
+      }
+      for (const [prop, v] of Object.entries(value)) validate(v, schema.properties[prop], prop);
+      break;
+    }
+    case 'array': {
+      if (!Array.isArray(value)) fail('expected array');
+      if (value.length < (schema.minItems || 0)) fail('expected at least ' + schema.minItems + ' item(s)');
+      for (const v of value) validate(v, schema.items, key);
+      if (schema.uniqueItems) {
+        const values = key === 'targets' ? value.map(t => t.sessionId + ':' + t.runId) : value;
+        if (new Set(values).size !== values.length) fail('duplicate item');
       }
       break;
-    case 'array':
-      if (!Array.isArray(value) || value.length < (schema.minItems || 0)) fail('expected array of session IDs');
-      if (new Set(value).size !== value.length) fail('duplicate session ID');
-      for (const v of value) validate(v, schema.items, key);
-      break;
+    }
     case 'integer':
       if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum) {
         fail(`expected integer in [${schema.minimum}, ${schema.maximum}]`);
@@ -129,7 +161,7 @@ function allocateBudgets(states, includeOutput) {
 }
 
 function projectItem(s, includeOutput, budget) {
-  if (!s.runId) return s;
+  if (s.status === 'not-found') return s;
   const out = {
     sessionId: s.sessionId,
     runId: s.runId,
@@ -145,6 +177,7 @@ function projectItem(s, includeOutput, budget) {
     toolCalls: s.toolCalls,
     turnCount: s.turnCount,
     resumable: s.resumable,
+    ...(['running', 'cancelling'].includes(s.status) ? { sinceUpdateSec: sinceUpdateSec(s.updatedAt) } : {}),
     durationMs: s.status === 'running' ? Math.max(0, Date.now() - s.startedAt) : s.durationMs,
     ...(s.finishedAt ? { finishedAt: s.finishedAt, outputPath: s.outputPath, totalChars: s.totalChars } : {}),
     ...(s.preview && (s.status === 'running' || !includeOutput) ? { preview: s.preview } : {}),
@@ -260,8 +293,10 @@ function snapshot(explicit) {
 }
 async function inspect(target) {
   if (!target.runId) return target;
-  if (workers.has(target.runId)) return store.session(target.sessionId);
-  return await store.current(target.sessionId, target.runId) || missing(target.sessionId);
+  const { sessionId, runId } = target;
+  const state = await store.current(sessionId, runId);
+  if (state?.sessionId === sessionId && state.runId === runId) return state;
+  return { sessionId, runId, status: 'not-found' };
 }
 async function collect(targets, mode, waitMs, includeOutput, recent, signal) {
   const deadline = performance.now() + waitMs;
@@ -269,8 +304,10 @@ async function collect(targets, mode, waitMs, includeOutput, recent, signal) {
   for (;;) {
     signal?.throwIfAborted();
     states = await Promise.all(targets.map(inspect));
-    const terminal = s => s.status !== 'running';
-    ready = !states.length || (mode === 'all' ? states.every(terminal) : states.some(terminal));
+    // Missing exact pairs stop either mode immediately. Legacy session-only misses keep their readiness semantics.
+    const missingPair = states.some(s => s.runId && s.status === 'not-found');
+    const terminal = s => s.status !== 'running' && s.status !== 'cancelling' && !(s.runId && s.status === 'not-found');
+    ready = missingPair || !states.length || (mode === 'all' ? states.every(terminal) : states.some(terminal));
     const remaining = deadline - performance.now();
     if (ready || remaining <= 0) break;
     await tick(remaining, signal);
@@ -307,7 +344,7 @@ async function cancel(a) {
         if (unlock) { unlock(); return result(s.status === 'cancelled' ? 'cancelled' : 'already-terminal'); }
       }
       const left = deadline - performance.now();
-      if (left <= 0) return result('cancelling');
+      if (left <= 0) return { ...result('cancelling'), sinceUpdateSec: sinceUpdateSec(s.updatedAt) };
       await tick(left);
     }
   }));
@@ -344,7 +381,12 @@ function send(frame) {
 async function dispatch(message, signal) {
   const { method, params = {} } = message;
   if (method === 'initialize') return { protocolVersion: versions.includes(params.protocolVersion)
-    ? params.protocolVersion : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-run-mcp', version: '1.0.0' } };
+    ? params.protocolVersion : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-run-mcp', version: '1.0.0' },
+    instructions: 'Launch parallel tasks with codex_run (default waitMs=0) and retain each (sessionId, runId) pair. '
+      + 'Use codex_wait({ targets: [{ sessionId, runId }], waitMs: ... }) to collect exact turns across resumes. '
+      + 'Use sessionIds for current turns or omit arguments for an active overview. '
+      + 'In hosts with background shell wakeup, optionally start one codex-run-wait watcher per logical batch, '
+      + 'then collect output with codex_wait({ targets, waitMs: 0 }).' };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools };
   if (method !== 'tools/call') throw Object.assign(new Error('Method not found'), { code: -32601 });
@@ -356,7 +398,7 @@ async function dispatch(message, signal) {
     validate(a, spec.inputSchema, spec.name);
     if (spec.name === 'codex_run') payload = await run(a, signal);
     if (spec.name === 'codex_cancel') payload = await cancel(a);
-    if (spec.name === 'codex_wait') payload = await collect(snapshot(a.sessionIds), a.mode ?? 'any',
+    if (spec.name === 'codex_wait') payload = await collect(a.targets ?? snapshot(a.sessionIds), a.mode ?? 'any',
       a.waitMs ?? c.defaultWaitMs, a.includeOutput ?? true, a.sessionIds ? 0 : (a.recent ?? 0), signal);
   } catch (err) {
     if (signal.aborted) throw Object.assign(new Error('Request cancelled'), { code: -32800 });

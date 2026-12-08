@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync,
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
-import { config } from './store.mjs';
+import { config, readRunReadOnly } from './store.mjs';
 
 function connect({ command, args = [], env = process.env } = {}) {
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -277,7 +277,9 @@ test('TERM-resistant descendant outlives its leader and cancelling stays honest 
   const r = await launch(c, { gate: 'never', descendant: true });
   await started(r.sessionId);
   const pid = Number(readFileSync(join(tmp, 'descendant')));
-  assert.equal((await cancel(c, [r.sessionId])).items[0].status, 'cancelling');
+  const [item] = (await cancel(c, [r.sessionId])).items;
+  assert.equal(item.status, 'cancelling');
+  assert.ok(Number.isInteger(item.sinceUpdateSec) && item.sinceUpdateSec >= 0);
   assert.equal((await launch(b, {}, { sessionId: r.sessionId })).code, 'session-busy');
   assert.equal((await finished(b, r.sessionId)).status, 'cancelled');
   if (process.platform === 'linux') {
@@ -403,7 +405,7 @@ test('SIGKILL of lock owner makes the interrupted session recoverable as stale',
   c.child.kill('SIGKILL');
   await c.closed;
   process.kill(pid, 'SIGKILL'); // The detached fake is outside the dead server's process group.
-  const state = (await poll(a, [r.sessionId])).items[0];
+  const state = (await a.call('codex_wait', { targets: [pair(r)], waitMs: 0 })).items[0];
   assert.equal(state.status, 'stale');
   assert.ok(existsSync(state.outputPath));
   assert.equal((await launch(b, {}, { sessionId: r.sessionId, waitMs: 10000 })).status, 'completed');
@@ -419,6 +421,7 @@ test('running preview, slots summary, recent lookup and portable open-source con
   const item = active.items.find(x => x.sessionId === running.sessionId);
   assert.ok(item.preview.startsWith('partial '));
   assert.equal(item.label, 'preview-check');
+  assert.ok(Number.isInteger(item.sinceUpdateSec) && item.sinceUpdateSec >= 0);
   assert.ok(!('pid' in item) && !('error' in item));
   release('preview-gate');
   await finished(a, running.sessionId);
@@ -441,4 +444,234 @@ test('running preview, slots summary, recent lookup and portable open-source con
   assert.equal(free.status, 'completed');
   const { args } = JSON.parse(readFileSync(free.outputPath + '.partial.argv'));
   assert.ok(!args.includes('-m') && !args.some(x => x.includes('model_context_window') || x.includes('auto_compact')));
+});
+
+function pair({ sessionId, runId }) { return { sessionId, runId }; }
+const pairArg = ({ sessionId, runId }) => sessionId + ':' + runId;
+const fixtureA = { sessionId: 'codex_000000000000000a', runId: 'run_000000000000000a' };
+const fixtureB = { sessionId: 'codex_000000000000000b', runId: 'run_000000000000000b' };
+
+test('initialize explains exact waits and validation reports fields and tool-specific aliases', async () => {
+  const { instructions } = await a.rpc('initialize');
+  for (const term of ['codex_run', 'waitMs=0', 'sessionId', 'runId', 'targets', 'sessionIds', 'codex-run-wait',
+    'per logical batch', 'waitMs: 0']) assert.ok(instructions.includes(term), term);
+  for (const [name, field, hints] of [
+    ['codex_run', 'sandbox', ['missing required fields: prompt', 'permission']],
+    ...['jobId', 'sessionId'].map(k => ['codex_cancel', k, ['missing required fields: sessionIds', 'sessionIds: ["codex_..."]']]),
+    ...['jobId', 'sessionId'].map(k => ['codex_wait', k, ['sessionIds: ["codex_..."]', 'targets: [{ sessionId, runId }]']]),
+    ['codex_wait', 'runId', ['targets: [{ sessionId, runId }]']],
+  ]) {
+    const r = await a.call(name, { [field]: 'x' });
+    assert.equal(r.code, 'tool-error');
+    for (const term of ['allowed fields:', 'unknown fields: ' + field, 'for ' + field + ' use', ...hints]) {
+      assert.ok(r.error.includes(term), r.error);
+    }
+  }
+  for (const extra of [{ recent: 0 }, { sessionIds: [] }]) {
+    assert.match((await a.call('codex_wait', { targets: [fixtureA], ...extra })).error, /mutually exclusive/);
+  }
+  for (const targets of [[], {}, [null], [fixtureA, { runId: fixtureA.runId, sessionId: fixtureA.sessionId }],
+    [{ ...fixtureA, extra: true }], [{ sessionId: fixtureA.sessionId }], [{ ...fixtureA, runId: 'run_a' }],
+    [{ ...fixtureA, sessionId: fixtureA.sessionId.toUpperCase() }]]) {
+    assert.equal((await a.call('codex_wait', { targets })).code, 'tool-error');
+  }
+});
+
+test('exact waits and a late watcher collect the archived turn while its resume runs', async () => {
+  const first = await launch(a, {}, { waitMs: 10000 });
+  assert.equal(first.status, 'completed');
+  const next = await launch(b, { gate: 'exact-resume' }, { sessionId: first.sessionId });
+  assert.equal(next.status, 'running');
+  assert.ok(!('waitCommand' in next));
+  try {
+    const targets = [pair(first), pair(next)];
+    const result = await b.call('codex_wait', { targets, waitMs: 0 });
+    assert.deepEqual(result.items.map(pair), targets);
+    assert.deepEqual(result.items.map(r => r.status), ['completed', 'running']);
+    assert.equal(result.items[0].output, first.output);
+    const cli = await runWatcher([pairArg(first)]);
+    assert.deepEqual(cli.ready, [{ ...pair(first), status: 'completed', durationMs: first.durationMs }]);
+
+    // Neither a foreign archive nor a record filed under the wrong run ID belongs to this pair.
+    const wrongSession = { ...pair(first), sessionId: fixtureA.sessionId };
+    const wrongRun = { ...pair(first), runId: fixtureB.runId };
+    writeFileSync(join(data, 'outputs', wrongRun.runId + '.json'), JSON.stringify(first));
+    for (const missing of [wrongSession, wrongRun]) {
+      const r = await b.call('codex_wait', { targets: [pair(next), missing], mode: 'all', waitMs: 2000 });
+      assert.equal(r.waitExpired, false);
+      assert.equal(r.items[0].status, 'running');
+      assert.deepEqual(r.items[1], { ...missing, status: 'not-found' });
+      assert.equal(readRunReadOnly(data, missing.sessionId, missing.runId), null);
+    }
+  } finally {
+    release('exact-resume');
+    await finished(b, first.sessionId);
+  }
+});
+
+function watcher(args, extraEnv = {}, nodeArgs = []) {
+  const child = spawn(process.execPath, [...nodeArgs, join(selfDir, 'wait.mjs'), ...args],
+    { cwd, env: { ...env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+  let stdout = '', stderr = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  const done = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', code => resolve({ code, stdout, stderr }));
+  });
+  return { child, done };
+}
+async function runWatcher(args, extraEnv, expected = 0, nodeArgs) {
+  const { stdout, stderr, code } = await watcher(args, extraEnv, nodeArgs).done;
+  assert.equal(code, expected, stderr || stdout);
+  assert.equal(expected === 2 ? stdout : stderr, '');
+  const line = (expected === 2 ? stderr : stdout).trimEnd();
+  assert.ok(!line.includes('\n'));
+  return JSON.parse(line);
+}
+
+function watcherDir() {
+  const dir = mkdtempSync(join(tmp, 'watch-'));
+  mkdirSync(join(dir, 'sessions'));
+  return dir;
+}
+function publish(dir, target, status, extra = {}) {
+  const file = join(dir, 'sessions', target.sessionId + '.json');
+  const record = { ...target, status, durationMs: 42, updatedAt: Date.now() - 2000, ...extra };
+  writeFileSync(file + '.tmp', JSON.stringify(record));
+  renameSync(file + '.tmp', file);
+}
+
+test('watcher any reports single and simultaneous completions, all waits for remaining targets', async () => {
+  const dir = watcherDir();
+  const args = ['--data-dir', dir, '--timeout-sec', '4', pairArg(fixtureA), pairArg(fixtureB)];
+  publish(dir, fixtureA, 'running');
+  publish(dir, fixtureB, 'running');
+  const any = runWatcher(['--mode', 'any', ...args]);
+  const all = runWatcher(['--mode', 'all', ...args]);
+  await delay(150);
+  publish(dir, fixtureA, 'completed', { output: 'private output body' });
+  const first = await any;
+  assert.deepEqual(first.ready, [{ ...fixtureA, status: 'completed', durationMs: 42 }]);
+  assert.equal(first.reason, 'ready');
+  assert.equal(first.waitExpired, false);
+  assert.equal(first.mode, 'any');
+  assert.deepEqual(first.pending.map(pair), [fixtureB]);
+  assert.ok(first.pending[0].sinceUpdateSec >= 2);
+  publish(dir, fixtureB, 'failed', { error: 'x'.repeat(5000) });
+  for (const result of [await all, await runWatcher(args)]) {
+    assert.equal(result.reason, 'ready');
+    assert.deepEqual(result.ready.map(pair), [fixtureA, fixtureB]);
+    assert.deepEqual(result.pending, []);
+    assert.equal(result.ready[1].error.length, 400);
+  }
+});
+
+test('read-only watcher times out on an abandoned run without touching locks or recovering it', async () => {
+  const dir = watcherDir();
+  publish(dir, fixtureA, 'running');
+  publish(dir, fixtureB, 'cancelling', { updatedAt: Date.now() + 30000 });
+  const lock = join(dir, 'sessions', fixtureB.sessionId + '.lock');
+  writeFileSync(lock, 'sentinel');
+  const before = statSync(lock, { bigint: true });
+  const tree = () => readdirSync(dir, { recursive: true }).sort();
+  const entries = tree();
+  const r = await runWatcher(['--data-dir', dir, '--timeout-ms', '100', pairArg(fixtureA), pairArg(fixtureB)]);
+  assert.equal(r.ok, true);
+  assert.equal(r.reason, 'timeout');
+  assert.equal(r.waitExpired, true);
+  assert.match(r.next, /codex_wait with targets/);
+  assert.deepEqual(r.ready, []);
+  assert.deepEqual(r.pending.map(item => item.status), ['running', 'cancelling']);
+  assert.equal(r.pending[1].sinceUpdateSec, 0);
+  assert.deepEqual(tree(), entries);
+  const after = statSync(lock, { bigint: true });
+  for (const key of ['ino', 'size', 'mtimeNs', 'ctimeNs', 'atimeNs']) assert.equal(after[key], before[key]);
+  assert.equal(readRunReadOnly(dir, fixtureA.sessionId, fixtureA.runId).status, 'running');
+});
+
+test('watcher exits 2 on invalid arguments and bad sessions directories, 3 on missing targets', async () => {
+  const dir = watcherDir();
+  const absent = join(dir, 'absent');
+  for (const args of [[], ['--unknown'], ['--timeout-sec', '0'], ['--timeout-sec', '7201'], ['--timeout-sec', '1.5'],
+    ['--mode', 'both'], ['--data-dir'], [pairArg(fixtureA) + ':extra'], ['../escape:' + fixtureA.runId]]) {
+    assert.ok((await runWatcher(args, {}, 2)).error);
+  }
+  for (const path of [absent, join(dir, 'sessions')]) {
+    assert.match((await runWatcher(['--data-dir', path, pairArg(fixtureA)], {}, 2)).error, /sessions/);
+    assert.ok(!existsSync(join(path, 'sessions')));
+  }
+  assert.ok(!existsSync(absent));
+  if (process.getuid() !== 0) {
+    const sessions = join(dir, 'sessions');
+    chmodSync(sessions, 0o000);
+    try { assert.match((await runWatcher(['--data-dir', dir, pairArg(fixtureA)], {}, 2)).error, /EACCES/); }
+    finally { chmodSync(sessions, 0o700); }
+  }
+  publish(dir, fixtureA, 'stale');
+  const args = ['--data-dir', dir, pairArg(fixtureA), pairArg(fixtureB)];
+  for (const mode of ['any', 'all']) {
+    assert.deepEqual(await runWatcher(['--mode', mode, ...args], {}, 3),
+      { ok: false, reason: 'not-found', missing: [fixtureB] });
+  }
+  assert.deepEqual(readdirSync(dir), ['sessions']);
+  assert.deepEqual(readdirSync(join(dir, 'sessions')), [fixtureA.sessionId + '.json']);
+});
+
+test('watcher resolves flag, environment, explicit config and XDG in order', async () => {
+  const dir = watcherDir(), absent = join(dir, 'absent');
+  publish(dir, fixtureA, 'cancelled');
+  const cfg = join(dir, 'watch-config.json');
+  writeFileSync(cfg, JSON.stringify({ dataDir: dir }));
+  const envCfg = { CODEX_MCP_DATA_DIR: '', CODEX_MCP_CONFIG: cfg, XDG_STATE_HOME: dir };
+  const arg = pairArg(fixtureA);
+  assert.equal((await runWatcher(['--data-dir', dir, arg], { ...envCfg, CODEX_MCP_DATA_DIR: absent })).reason, 'ready');
+  assert.equal((await runWatcher([arg], { CODEX_MCP_DATA_DIR: dir, CODEX_MCP_CONFIG: absent })).reason, 'ready');
+  assert.equal((await runWatcher([arg], envCfg)).reason, 'ready');
+  const xdg = mkdtempSync(join(tmp, 'xdg-'));
+  symlinkSync(dir, join(xdg, 'codex-run-mcp'));
+  assert.equal((await runWatcher([arg], { ...envCfg, CODEX_MCP_CONFIG: absent, XDG_STATE_HOME: xdg })).reason, 'ready');
+  const help = await watcher(['-h'], { CODEX_MCP_CONFIG: absent }).done;
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--timeout-sec/);
+});
+
+test('watcher polls through watch errors and handles SIGINT and SIGTERM', async () => {
+  const dir = watcherDir();
+  const preload = join(dir, 'watch.cjs'), marker = join(dir, 'watch-attempt');
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const watch = fs.watch;
+    fs.watch = (...args) => {
+      fs.writeFileSync(process.env.WATCH_MARKER, '');
+      if (process.env.WATCH_FAILURE === 'open') throw new Error('watch unavailable');
+      const handle = watch(...args);
+      if (process.env.WATCH_FAILURE === 'event') setImmediate(() => handle.emit('error', new Error('watch failed')));
+      return handle;
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  for (const scenario of ['open', 'event', 'SIGINT', 'SIGTERM']) {
+    publish(dir, fixtureA, 'running');
+    const { child, done } = watcher(['--data-dir', dir, '--timeout-sec', '4', pairArg(fixtureA)],
+      { WATCH_FAILURE: scenario, WATCH_MARKER: marker }, ['--require', preload]);
+    await until(() => existsSync(marker), 'watch subscription');
+    rmSync(marker);
+    if (scenario.startsWith('SIG')) {
+      child.kill(scenario);
+      const { code, stdout } = await done;
+      assert.equal(code, scenario === 'SIGINT' ? 130 : 143);
+      assert.deepEqual(JSON.parse(stdout), { ok: false, reason: 'interrupted', signal: scenario });
+    } else {
+      // Allow the initial scan and asynchronous watcher error to finish before the only update.
+      await delay(100);
+      publish(dir, fixtureA, 'stale');
+      const { code, stdout } = await done;
+      assert.equal(code, 0);
+      const result = JSON.parse(stdout);
+      assert.equal(result.reason, 'ready');
+      assert.equal(result.ready[0].status, 'stale');
+      assert.ok(result.elapsedSec < 4, 'poll should discover the update before the deadline');
+    }
+  }
 });

@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { closeSync, copyFileSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync,
   readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { defaultDataDir, readJsonIfExists as read } from './run-reader.mjs';
+export { assertReadableSessionsDir, readRunReadOnly } from './run-reader.mjs';
 
 const defaults = {
   allowedRoots: [],
@@ -54,8 +55,7 @@ export function isAllowedCwd(canonicalCwd) {
   return allowedRoots.some(r => canonicalCwd === r || canonicalCwd.startsWith(r + '/'));
 }
 
-const defaultDataDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-run-mcp');
-export const dataDir = resolve(process.env.CODEX_MCP_DATA_DIR || defaultDataDir);
+export const dataDir = resolve(process.env.CODEX_MCP_DATA_DIR || config.dataDir || defaultDataDir);
 export const id = prefix => prefix + '_' + randomBytes(8).toString('hex');
 const sessionFile = sid => join(dataDir, 'sessions', sid + '.json');
 const historyFile = rid => join(dataDir, 'outputs', rid + '.json');
@@ -101,10 +101,6 @@ function atomic(path, data) {
   } finally {
     rmSync(tmp, { force: true });
   }
-}
-function read(path) {
-  try { return JSON.parse(readFileSync(path, 'utf8')); }
-  catch (err) { if (err.code !== 'ENOENT') throw err; return null; }
 }
 export const session = sid => read(sessionFile(sid));
 export const save = state => atomic(sessionFile(state.sessionId), state);
