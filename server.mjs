@@ -22,7 +22,7 @@ const cwdDescription = store.allowedRoots.length
   ? `Absolute existing directory within configured allowedRoots (${store.allowedRoots.join(', ')}). Required on fresh runs.`
   : 'Absolute existing workspace directory. Required on fresh runs.';
 const tools = [
-  tool('codex_run', 'Start a local Codex turn. By default waitMs=0 returns immediately with sessionId, runId, resolved settings and slot usage. Launch parallel workers or do other work while Codex runs in the background. Call codex_wait when ready to collect results. Resume a finished, resumable session with its sessionId and a new prompt. Omitted settings inherit on resume. session-busy identifies the active run. On capacity-full, wait for a slot and retry.', {
+  tool('codex_run', 'Start a local Codex turn. By default waitMs=0 returns immediately with sessionId, runId, resolved settings and slot usage. Launch parallel workers or do other work while Codex runs in the background. When ready to wait, either run one background `codex-run-wait --mode any <sessionId>:<runId> [...]` per batch (in hosts with background shell wakeup) and collect via codex_wait({ targets, waitMs: 0 }), or call codex_wait({ targets }). Resume a finished, resumable session with its sessionId and a new prompt. Omitted settings inherit on resume. session-busy identifies the active run. On capacity-full, wait for a slot and retry.', {
     prompt: { type: 'string', minLength: 1, description: 'Complete task for this turn, sent verbatim on stdin.' },
     cwd: { type: 'string', description: cwdDescription },
     model: choice(c.models, c.defaultModel), reasoningEffort: choice(c.efforts, c.defaultEffort),
@@ -279,7 +279,7 @@ async function run(a, signal) {
         ...(c.autoCompactTokenLimit ? { autoCompactTokenLimit: c.autoCompactTokenLimit } : {}),
       },
       slots: store.slotSummary(),
-      next: 'Continue other work or launch more tasks; call codex_wait when ready to collect results.',
+      next: 'Continue other work or launch more tasks. When waiting for completion, run one background watcher per batch: `codex-run-wait --mode any <sessionId>:<runId> [...]` (if background shell wakeup is available) then collect via codex_wait({ targets, waitMs: 0 }); otherwise call codex_wait({ targets }).',
     };
   } finally {
     if (!transferred) { releaseSlot?.(); unlock?.(); }
@@ -383,10 +383,10 @@ async function dispatch(message, signal) {
   if (method === 'initialize') return { protocolVersion: versions.includes(params.protocolVersion)
     ? params.protocolVersion : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'codex-run-mcp', version: '1.0.0' },
     instructions: 'Launch parallel tasks with codex_run (default waitMs=0) and retain each (sessionId, runId) pair. '
-      + 'Use codex_wait({ targets: [{ sessionId, runId }], waitMs: ... }) to collect exact turns across resumes. '
-      + 'Use sessionIds for current turns or omit arguments for an active overview. '
-      + 'In hosts with background shell wakeup, optionally start one codex-run-wait watcher per logical batch, '
-      + 'then collect output with codex_wait({ targets, waitMs: 0 }).' };
+      + 'In hosts with background shell wakeup, prefer one background command per logical batch instead of timer polling: '
+      + '`codex-run-wait --mode any <sessionId>:<runId> [...]` (use --mode all to wait for all), then collect output with codex_wait({ targets: [{ sessionId, runId }], waitMs: 0 }). '
+      + 'In MCP-only hosts, use codex_wait({ targets: [{ sessionId, runId }], waitMs: ... }) to collect exact turns across resumes; '
+      + 'use sessionIds for current turns or omit arguments for an active overview.' };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools };
   if (method !== 'tools/call') throw Object.assign(new Error('Method not found'), { code: -32601 });
