@@ -139,9 +139,31 @@ function hasLiveMember(pgid, procPgid) {
   });
 }
 
+const codexKeyPattern = /^[A-Za-z0-9_.-]+$/;
+function tomlValue(v) {
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'boolean') return String(v);
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  if (Array.isArray(v)) return '[' + v.map(tomlValue).join(', ') + ']';
+  throw new Error('Unsupported codexConfig value type');
+}
+
+function extraCodexArgs() {
+  const entries = config.codexConfig && typeof config.codexConfig === 'object' && !Array.isArray(config.codexConfig)
+    ? Object.entries(config.codexConfig) : [];
+  const out = [];
+  for (const [k, v] of entries) {
+    if (v === undefined || v === null) continue;
+    if (!codexKeyPattern.test(k)) throw new Error('Invalid codexConfig key: ' + k);
+    out.push('-c', `${k}=${tomlValue(v)}`);
+  }
+  return out;
+}
+
 export async function execute(state, prompt, timeoutMs, signal, onUpdate) {
   const { model, reasoningEffort, permission, cwd, codexThreadId: threadId } = state;
   const common = ['--json', '--skip-git-repo-check',
+    ...extraCodexArgs(),
     ...(model ? ['-m', model] : []),
     ...(reasoningEffort ? ['-c', `model_reasoning_effort="${reasoningEffort}"`] : []),
     '-c', `sandbox_mode="${permission}"`, '-c', 'approval_policy="never"',

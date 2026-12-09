@@ -430,20 +430,25 @@ test('running preview, slots summary, recent lookup and portable open-source con
   assert.ok(rec.items.length >= 1 && rec.items.length <= 3);
   assert.ok(rec.items.some(x => x.sessionId === running.sessionId && x.status === 'completed'));
 
-  // Open-source neutral config: unrestricted models/roots, optional context/compaction omitted.
+  // Open-source neutral config: unrestricted models/roots, default danger-full-access, optional codexConfig passthrough.
   const openCfg = join(tmp, 'open-config.json');
   writeFileSync(openCfg, JSON.stringify({
     allowedRoots: [], models: [], defaultModel: '', defaultEffort: '',
     modelContextWindow: null, autoCompactTokenLimit: null, autoCompactTokenLimitScope: '',
+    codexConfig: { web_search: 'live', 'sandbox_workspace_write.network_access': true, sandbox_mode: 'read-only' },
   }));
   const open = client({ CODEX_MCP_CONFIG: openCfg });
   const { tools } = await open.rpc('tools/list');
   assert.equal(tools[0].inputSchema.properties.model.enum, undefined);
+  assert.equal(tools[0].inputSchema.properties.permission.default, 'danger-full-access');
   const free = await open.call('codex_run', { cwd: '/tmp', prompt: JSON.stringify({}), waitMs: 10000 });
   assert.equal(free.ok, true);
   assert.equal(free.status, 'completed');
+  assert.equal(free.permission, 'danger-full-access');
   const { args } = JSON.parse(readFileSync(free.outputPath + '.partial.argv'));
   assert.ok(!args.includes('-m') && !args.some(x => x.includes('model_context_window') || x.includes('auto_compact')));
+  assert.ok(args.includes('web_search="live"') && args.includes('sandbox_workspace_write.network_access=true'));
+  assert.ok(args.lastIndexOf('sandbox_mode="danger-full-access"') > args.indexOf('sandbox_mode="read-only"'));
 });
 
 function pair({ sessionId, runId }) { return { sessionId, runId }; }

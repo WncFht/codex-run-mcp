@@ -94,7 +94,8 @@ codex-run-wait --data-dir /abs/path/to/data-dir --mode any --timeout-sec 1800 \
 | `allowedRoots` | `[]` | 允许的 `cwd` 根目录白名单；空数组不限制。 |
 | `models` / `defaultModel` | `[]` / `""` | 非空时注入 schema 枚举并严格校验；为空时允许任意模型或沿用 `~/.codex/config.toml`。 |
 | `efforts` / `defaultEffort` | `["low","medium","high","xhigh"]` / `"medium"` | 允许的 `reasoningEffort` 与默认值。 |
-| `permissions` / `defaultPermission` / `permissionCeiling` | `["read-only","workspace-write"]` | 合法权限、默认值与硬上限；续接继承权限受上限约束。 |
+| `permissions` / `defaultPermission` / `permissionCeiling` | `["read-only","workspace-write","danger-full-access"]` / `"danger-full-access"` / `"danger-full-access"` | 合法权限、默认值与硬上限。默认 `danger-full-access` 以保留完整联网（`curl`、文献检索、`git`）与跨目录读写能力，避免 `workspace-write` 静默断网；调用时仍可显式传 `permission: "read-only"` 或 `"workspace-write"` 降权，或在 `config.json` 将 `permissionCeiling` 收紧为 `"workspace-write"`。 |
+| `codexConfig` | `{}` | 可选的通用 Codex CLI `-c key=value` 透传字典（支持字符串、布尔、数字、数组），例如 `{ "web_search": "live" }` 或 `{ "sandbox_workspace_write.network_access": true }`。透传参数位于核心安全参数之前，不会覆盖当次调用解析出的 `model`、`sandbox_mode`、`approval_policy`。 |
 | `maxConcurrent` | `5` | 跨会话共享的最大并发任务槽数。 |
 | `defaultWaitMs` / `maxWaitMs` | `120000` / `150000` | `codex_wait` 默认与最大单次阻塞等待时长（毫秒）。 |
 | `timeoutMs` / `idleTimeoutMs` | `7200000` / `900000` | 单轮总时限（2 小时）与无活动看门狗（15 分钟）；超时与失败均保留 `codexThreadId` 与部分正文。 |
@@ -123,6 +124,7 @@ npm test
 
 ## 边界说明
 
+- 默认权限为 `danger-full-access` 且 `approval_policy="never"`，使后台 Codex 具备与本机直接运行 `codex` 一致的完整联网与读写能力；如需在受限环境运行，可在 `config.json` 中收紧 `permissionCeiling` / `defaultPermission`（例如改为 `workspace-write` 或 `read-only`）并配置 `allowedRoots`。
 - 单独终止或重挂 `codex-run-wait` 不会影响后台 Codex worker；但 MCP 服务本身收到 stdin EOF、`SIGINT` 或 `SIGTERM` 时会优雅终止本进程启动的 Codex 进程组（`SIGTERM` 2 秒后升级 `SIGKILL`）并释放锁。
 - 若服务进程遭遇不可捕获的 `SIGKILL`，内核会自动释放锁，下次由 MCP `codex_wait` 查询或续接时该会话恢复为 `stale`；纯只读的 `codex-run-wait` 会在 `--timeout-sec` 到期后退出并提示回 MCP 核实。脱离父进程组的孤儿 Codex 子进程可能仍存活。
 - 数据目录所在文件系统必须支持内核 `flock` 与同目录原子 `rename`。
